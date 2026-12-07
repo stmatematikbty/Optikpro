@@ -515,6 +515,11 @@
   }
   .omr-sheet svg { display: block; width: 100%; height: auto; }
 
+  .omr-sheet.full-page { margin-bottom: 12px; }
+  .sheet-preview-grid.sectioned { display: block; }
+  .key-sec-bolum { background: var(--primary); color: #fff; padding: 7px 11px; border-radius: 9px; font-weight: 800; font-size: 0.86rem; margin: 14px 0 8px 0; }
+  .key-sec-ders { background: var(--teal-soft); color: var(--teal); padding: 5px 11px; border-radius: 8px; font-weight: 800; font-size: 0.84rem; margin: 10px 0 6px 0; }
+
   /* Yazdırma (A4 Print) CSS */
   @media print {
     @page { size: A4; margin: 10mm; }
@@ -538,6 +543,8 @@
     .sheet-preview-grid.layout-1 { grid-template-columns: 1fr !important; }
     .sheet-preview-grid.layout-2 { grid-template-columns: 1fr 1fr !important; }
     .omr-sheet { border: 1px dashed #64748b !important; }
+    .omr-sheet.full-page { margin: 0 !important; break-after: page; page-break-after: always; }
+    .omr-sheet.full-page:last-child { break-after: auto; page-break-after: auto; }
   }
 </style>
 </head>
@@ -663,6 +670,14 @@
         <div>
           <label class="field-label">Sınav Tarihi</label>
           <input type="date" id="exam-date">
+        </div>
+        <div style="grid-column:1 / -1;">
+          <label class="field-label">Sınav Şablonu</label>
+          <select id="exam-template" onchange="applyExamTemplate()">
+            <option value="">Standart (tek bölüm, soru sayısını ben girerim)</option>
+            <option value="yz78">Deneme Sınavı — 7 ve 8. Sınıf (Sözel 50 + Sayısal 40 = 90 soru)</option>
+            <option value="yz56">Deneme Sınavı — 5 ve 6. Sınıf (Sözel 45 + Sayısal 30 = 75 soru)</option>
+          </select>
         </div>
         <div>
           <label class="field-label">Soru Sayısı (5 - 60)</label>
@@ -1004,6 +1019,7 @@ let db = {
 
 let selectedCourseId = null;
 let editingExamId = null;
+let editingSections = null;   // bölümlü sınav şablonu (ör. Deneme Sınavı şablonu) için bölüm/ders tanımı
 let currentScanAnswers = [];
 let currentScanSuspect = [];
 let cameraStream = null;
@@ -1012,6 +1028,179 @@ let cameraStream = null;
 // ---------------------------------------------------------------------------
 // Ortak yardımcılar: anahtar, puanlama, doğruluk kontrolü
 // ---------------------------------------------------------------------------
+
+// ============================================================================
+// SINAV ŞABLONLARI (bölümlü / dersli deneme sınavları)
+// ============================================================================
+const EXAM_TEMPLATES = {
+  yz78: {
+    title: 'Deneme Sınavı (7-8. Sınıf)',
+    bolumler: [
+      { name: 'Sözel Bölüm', minutes: 75, dersler: [
+        { name: 'Türkçe', short: 'Türkçe', count: 20, weight: 4 },
+        { name: 'T.C. İnkılap Tarihi ve Atatürkçülük', short: 'İnkılap Tarihi', count: 10, weight: 1 },
+        { name: 'Din Kültürü ve Ahlak Bilgisi', short: 'Din Kültürü', count: 10, weight: 1 },
+        { name: 'Yabancı Dil (İngilizce)', short: 'İngilizce', count: 10, weight: 1 }
+      ]},
+      { name: 'Sayısal Bölüm', minutes: 80, dersler: [
+        { name: 'Matematik', short: 'Matematik', count: 20, weight: 4 },
+        { name: 'Fen Bilimleri', short: 'Fen Bilimleri', count: 20, weight: 4 }
+      ]}
+    ]
+  },
+  yz56: {
+    title: 'Deneme Sınavı (5-6. Sınıf)',
+    bolumler: [
+      { name: 'Sözel Bölüm', minutes: 70, dersler: [
+        { name: 'Türkçe', short: 'Türkçe', count: 15, weight: 4 },
+        { name: 'T.C. İnkılap Tarihi ve Atatürkçülük', short: 'İnkılap Tarihi', count: 10, weight: 1 },
+        { name: 'Din Kültürü ve Ahlak Bilgisi', short: 'Din Kültürü', count: 10, weight: 1 },
+        { name: 'Yabancı Dil (İngilizce)', short: 'İngilizce', count: 10, weight: 1 }
+      ]},
+      { name: 'Sayısal Bölüm', minutes: 60, dersler: [
+        { name: 'Matematik', short: 'Matematik', count: 15, weight: 4 },
+        { name: 'Fen Bilimleri', short: 'Fen Bilimleri', count: 15, weight: 4 }
+      ]}
+    ]
+  }
+};
+
+function sectionTotal(sections) {
+  return sections.reduce((a, b) => a + b.dersler.reduce((x, d) => x + d.count, 0), 0);
+}
+
+// Her sorunun hangi bölüm/derse ait olduğunu veren dizi
+function sectionIndexMap(sections) {
+  const out = [];
+  sections.forEach((b, bi) => {
+    const bTotal = b.dersler.reduce((a, d) => a + d.count, 0);
+    b.dersler.forEach((d, di) => {
+      for (let k = 0; k < d.count; k++) {
+        out.push({
+          bolum: b.name, bolumIdx: bi, ders: d.name, short: d.short || d.name, weight: d.weight == null ? 1 : d.weight,
+          bolumStart: di === 0 && k === 0, dersStart: k === 0,
+          bolumInfo: `${b.name} • ${bTotal} soru • ${b.minutes} dk`,
+          dersInfo: `${d.name} (${d.count} soru)`
+        });
+      }
+    });
+  });
+  return out;
+}
+
+function qTopic(q) { return (q && (q.outcome || q.subject)) || ''; }
+
+// Ders bazlı doğru/yanlış/boş/net
+function subjectStats(exam, booklet, answers) {
+  if (!exam.sections) return [];
+  const smap = sectionIndexMap(exam.sections);
+  const order = [], by = {};
+  for (let i = 0; i < exam.qCount; i++) {
+    const m = smap[i];
+    if (!m) continue;
+    if (!by[m.ders]) { by[m.ders] = { name: m.ders, short: m.short, bolum: m.bolum, correct: 0, wrong: 0, blank: 0, total: 0 }; order.push(m.ders); }
+    const o = by[m.ders];
+    const key = keyFor(exam.questions[i], booklet);
+    const ans = (answers && answers[i]) || '';
+    o.total++;
+    if (!ans) o.blank++;
+    else if (key && ans === key) o.correct++;
+    else o.wrong++;
+  }
+  const pen = exam.penalty || 0;
+  return order.map(n => {
+    const o = by[n];
+    o.net = pen > 0 ? +(o.correct - o.wrong / pen).toFixed(2) : o.correct;
+    return o;
+  });
+}
+
+function subjectSummaryHtml(exam, booklet, answers) {
+  const st = subjectStats(exam, booklet, answers);
+  if (!st.length) return '';
+  return '<div style="margin:6px 0 2px 0; line-height:1.9;">' + st.map(d => {
+    const pct = d.total ? d.correct / d.total : 0;
+    const cls = pct >= 0.7 ? 'badge-green' : (pct >= 0.5 ? 'badge-amber' : 'badge-red');
+    return `<span class="badge ${cls}" style="margin:2px 4px 2px 0;">${escapeHtml(d.short)}: ${d.correct}D ${d.wrong}Y ${d.blank}B • Net ${d.net}</span>`;
+  }).join('') + '</div>';
+}
+
+// Öğrencinin eksik soruları ve telafi odağı (bölümlü sınavda ders bazlı)
+function studentFocus(exam, r) {
+  const missedNums = [], items = [];
+  if (exam.sections) {
+    const smap = sectionIndexMap(exam.sections);
+    const by = {}, order = [];
+    exam.questions.slice(0, exam.qCount).forEach((q, idx) => {
+      const m = smap[idx]; if (!m) return;
+      if (!by[m.ders]) { by[m.ders] = { total: 0, missed: [] }; order.push(m.ders); }
+      by[m.ders].total++;
+      if (!isCorrectAns(r.answers[idx], keyFor(q, r.booklet))) {
+        by[m.ders].missed.push(idx + 1);
+        missedNums.push('S' + (idx + 1));
+      }
+    });
+    order.forEach(n => {
+      const o = by[n];
+      if ((o.total - o.missed.length) / o.total < 0.7) {
+        items.push(`${n} (yanlış/boş bıraktığı sorular: ${o.missed.join(', ')})`);
+      }
+    });
+  } else {
+    exam.questions.slice(0, exam.qCount).forEach((q, idx) => {
+      if (!isCorrectAns(r.answers[idx], keyFor(q, r.booklet))) {
+        missedNums.push('S' + (idx + 1));
+        const t = qTopic(q);
+        if (t && !items.includes(t)) items.push(t);
+      }
+    });
+  }
+  return { missedNums, items };
+}
+
+function lockTemplateFields() {
+  const locked = !!editingSections;
+  const eq = document.querySelector('[onclick="distributeEqualPoints()"]');
+  if (eq) eq.style.display = locked ? 'none' : '';
+  document.getElementById('exam-qcount').disabled = locked;
+  document.getElementById('exam-choices').disabled = locked;
+}
+
+function applyExamTemplate() {
+  const sel = document.getElementById('exam-template');
+  const key = sel.value;
+  const t = EXAM_TEMPLATES[key];
+  const qEl = document.getElementById('exam-qcount');
+
+  // Kayıtlı bir sınav açıkken şablon seçilirse, o sınavın üzerine yazılmaz: yeni sınav olarak hazırlanır
+  if (editingExamId) {
+    editingExamId = null;
+    document.getElementById('exam-selector').value = '';
+    document.getElementById('delete-exam-btn').style.display = 'none';
+  }
+
+  if (!t) {
+    editingSections = null;
+    qEl.value = 10;
+    lockTemplateFields();
+    rebuildKeyRows([]);
+    showToast('Standart sınav: soru sayısını kendiniz girin.');
+    return;
+  }
+  editingSections = JSON.parse(JSON.stringify(t.bolumler));
+  editingSections.__key = key;
+  qEl.value = sectionTotal(editingSections);
+  document.getElementById('exam-choices').value = '4';
+  document.getElementById('exam-penalty').value = '3';       // 3 yanlış 1 doğruyu götürür
+  document.getElementById('exam-booklets').value = 'A';
+  const titleEl = document.getElementById('exam-title');
+  const knownTitles = Object.keys(EXAM_TEMPLATES).map(k => EXAM_TEMPLATES[k].title);
+  if (!titleEl.value.trim() || knownTitles.includes(titleEl.value.trim())) titleEl.value = t.title;
+  lockTemplateFields();
+  rebuildKeyRows([]);
+  showToast(sectionTotal(editingSections) + ' soruluk şablon kuruldu. Cevap anahtarını girip kaydedin.');
+}
+
 function keyFor(q, booklet) {
   q = q || {};
   return booklet === 'B' ? (q.ansB || q.ansA || '') : (q.ansA || '');
@@ -1039,6 +1228,28 @@ function scoreAnswers(exam, booklet, answers) {
     score = Math.round((raw / maxPoints) * 100 * 10) / 10;
   } else {
     score = Math.round((net / exam.qCount) * 100 * 10) / 10;
+  }
+  // Bölümlü (LGS usulü) sınav: ders neti (D - Y/3) x katsayı toplamı, maksimuma oranlanır, 100 üzerinden
+  if (exam.sections) {
+    const smap = sectionIndexMap(exam.sections);
+    const t = {};
+    for (let i = 0; i < exam.qCount; i++) {
+      const m = smap[i];
+      if (!m) continue;
+      const o = t[m.ders] || (t[m.ders] = { c: 0, w: 0, n: 0, weight: m.weight });
+      o.n++;
+      const ans = (answers && answers[i]) || '';
+      const key = keyFor(exam.questions[i], booklet);
+      if (ans) { if (key && ans === key) o.c++; else o.w++; }
+    }
+    let wNet = 0, wMax = 0;
+    Object.keys(t).forEach(k => {
+      const o = t[k];
+      const dn = penalty > 0 ? o.c - o.w / penalty : o.c;
+      wNet += o.weight * dn;
+      wMax += o.weight * o.n;
+    });
+    if (wMax > 0) score = Math.round((Math.max(0, wNet) / wMax) * 100 * 10) / 10;
   }
   return { correct, wrong, blank, net, score, maxPoints };
 }
@@ -1074,6 +1285,19 @@ function loadDB() {
       db.courses = Array.isArray(parsed.courses) ? parsed.courses : [];
       db.exams = Array.isArray(parsed.exams) ? parsed.exams : [];
       db.results = Array.isArray(parsed.results) ? parsed.results : [];
+      let migrated = false;
+      db.exams.forEach(e => {
+        if (e && typeof e.title === 'string') e.title = e.title.replace('Yükseltme Zamanı Deneme Sınavı', 'Deneme Sınavı');
+        // Katsayısı olmayan eski şablonlu sınavlara LGS katsayılarını ver ve puanları yeniden hesapla
+        if (e && e.sections && EXAM_TEMPLATES[e.template]) {
+          const tplW = {};
+          EXAM_TEMPLATES[e.template].bolumler.forEach(b => b.dersler.forEach(d => { tplW[d.name] = d.weight; }));
+          let need = false;
+          e.sections.forEach(b => b.dersler.forEach(d => { if (d.weight == null) { d.weight = tplW[d.name] != null ? tplW[d.name] : 1; need = true; } }));
+          if (need) { migrated = true; recomputeExamResults(e); }
+        }
+      });
+      if (migrated) { try { localStorage.setItem(STORAGE_KEY, JSON.stringify(db)); } catch (err) {} }
     } else {
       loadDemoData(false);
     }
@@ -1370,6 +1594,9 @@ function resetExamForm() {
   document.getElementById('exam-selector').value = '';
   document.getElementById('exam-title').value = '';
   document.getElementById('exam-date').value = new Date().toISOString().slice(0, 10);
+  editingSections = null;
+  document.getElementById('exam-template').value = '';
+  lockTemplateFields();
   document.getElementById('exam-qcount').value = 10;
   document.getElementById('exam-choices').value = '4';
   document.getElementById('exam-penalty').value = '0';
@@ -1384,6 +1611,10 @@ function loadExamIntoEditor(examId) {
   if (!ex) return;
 
   editingExamId = ex.id;
+  editingSections = ex.sections ? JSON.parse(JSON.stringify(ex.sections)) : null;
+  if (editingSections) editingSections.__key = ex.template || '';
+  document.getElementById('exam-template').value = ex.template || '';
+  lockTemplateFields();
   document.getElementById('exam-course-id').value = ex.courseId;
   document.getElementById('exam-title').value = ex.title;
   document.getElementById('exam-date').value = ex.date;
@@ -1413,6 +1644,11 @@ function collectCurrentKeyRows() {
 
 function normalizeQCount() {
   const el = document.getElementById('exam-qcount');
+  if (editingSections) {
+    const t = sectionTotal(editingSections);
+    el.value = t;
+    return t;
+  }
   let v = parseInt(el.value);
   if (!v || v < 5) v = (v && v < 5) ? 5 : 10;
   if (v > 60) v = 60;
@@ -1420,13 +1656,23 @@ function normalizeQCount() {
   return v;
 }
 
+function syncDersWeights() {
+  if (!editingSections) return;
+  document.querySelectorAll('.ders-weight-input').forEach(inp => {
+    const v = parseFloat(inp.value);
+    editingSections.forEach(b => b.dersler.forEach(d => { if (d.name === inp.dataset.ders) d.weight = v >= 0 ? v : 1; }));
+  });
+}
+
 function rebuildKeyRows(existingData = null) {
+  syncDersWeights();
   const qCount = normalizeQCount();
   const choiceCount = parseInt(document.getElementById('exam-choices').value) || 4;
   const hasB = document.getElementById('exam-booklets').value === 'AB';
   const prev = existingData || collectCurrentKeyRows();
   const letters = LETTERS.slice(0, choiceCount);
   const defaultPts = +(100 / qCount).toFixed(2);
+  const smap = editingSections ? sectionIndexMap(editingSections) : null;
 
   const container = document.getElementById('key-rows-container');
   let html = '';
@@ -1435,6 +1681,17 @@ function rebuildKeyRows(existingData = null) {
     const item = prev[i] || { num: i + 1, ansA: '', ansB: '', points: defaultPts, outcome: '' };
     const ansA = letters.includes(item.ansA) ? item.ansA : '';
     const ansB = letters.includes(item.ansB) ? item.ansB : '';
+
+    if (smap) {
+      if (smap[i].bolumStart) html += `<div class="key-sec-bolum">${escapeHtml(smap[i].bolumInfo)}</div>`;
+      if (smap[i].dersStart) {
+        html += `<div class="key-sec-ders" style="display:flex; justify-content:space-between; align-items:center; gap:8px;">
+          <span>${escapeHtml(smap[i].dersInfo)}</span>
+          <label style="display:flex; align-items:center; gap:5px; font-size:0.78rem; white-space:nowrap;">Katsayı
+            <input type="number" class="ders-weight-input" data-ders="${escapeHtml(smap[i].ders)}" value="${smap[i].weight}" min="0" step="0.5" style="width:64px; padding:4px 6px; font-size:16px; text-align:center;">
+          </label></div>`;
+      }
+    }
 
     html += `
       <div class="key-row" data-ans-a="${ansA}" data-ans-b="${ansB}">
@@ -1452,12 +1709,12 @@ function rebuildKeyRows(existingData = null) {
               ${letters.map(L => `<button type="button" class="bubble-btn ${ansB === L ? 'active' : ''}" onclick="setKeyChoice(this, 'B', '${L}')">${L}</button>`).join('')}
             </div>
           </div>` : ''}
-          <div style="width:76px;">
+          <div style="width:76px;${smap ? ' display:none;' : ''}">
             <input type="number" class="q-pts-input" value="${item.points}" step="0.5" min="0" oninput="updateTotalPointsBadge()" title="Soru Puanı" style="padding:6px 8px; font-size:16px; text-align:center;">
           </div>
         </div>
         <div>
-          <input type="text" class="q-out-input" value="${escapeHtml(item.outcome)}" placeholder="İsteğe bağlı kazanım kodu / açıklaması (Boş bırakılabilir)" style="padding:7px 10px;">
+          <input type="text" class="q-out-input" value="${escapeHtml(item.outcome)}" placeholder="${smap ? 'İsteğe bağlı kazanım (boşsa ders adı kullanılır)' : 'İsteğe bağlı kazanım kodu / açıklaması (Boş bırakılabilir)'}" style="padding:7px 10px;">
         </div>
       </div>
     `;
@@ -1486,6 +1743,10 @@ function distributeEqualPoints() {
 }
 
 function updateTotalPointsBadge() {
+  if (editingSections) {
+    document.getElementById('total-points-badge').textContent = 'LGS puanı: 100 üzerinden (katsayılı)';
+    return;
+  }
   let sum = 0;
   document.querySelectorAll('.q-pts-input').forEach(inp => { sum += parseFloat(inp.value) || 0; });
   document.getElementById('total-points-badge').textContent = `Toplam: ${Math.round(sum * 100) / 100} Puan`;
@@ -1518,6 +1779,11 @@ function saveExam() {
   // Satır sayısı soru sayısıyla uyuşmuyorsa (ör. alan değişti ama olay tetiklenmedi) yeniden kur
   if (document.querySelectorAll('.key-row').length !== qCount) rebuildKeyRows(collectCurrentKeyRows());
   const questions = collectCurrentKeyRows();
+  const secMap = editingSections ? sectionIndexMap(editingSections) : null;
+  if (secMap) questions.forEach((q, i) => { q.subject = secMap[i] ? secMap[i].ders : ''; });
+  syncDersWeights();
+  const sectionsToSave = editingSections ? JSON.parse(JSON.stringify(editingSections.map(b => b))) : null;
+  const templateKey = editingSections ? (document.getElementById('exam-template').value || '') : '';
 
   // Cevap anahtarı eksiksiz mi?
   const missing = [];
@@ -1543,9 +1809,11 @@ function saveExam() {
   let examObj;
   if (oldExam) {
     examObj = { id: oldExam.id, courseId, title, date, qCount, choiceCount, penalty, booklets, questions };
+    if (sectionsToSave) { examObj.sections = sectionsToSave; examObj.template = templateKey; }
     db.exams[db.exams.findIndex(e => e.id === oldExam.id)] = examObj;
   } else {
     examObj = { id: uid('exm'), courseId, title, date, qCount, choiceCount, penalty, booklets, questions };
+    if (sectionsToSave) { examObj.sections = sectionsToSave; examObj.template = templateKey; }
     db.exams.push(examObj);
     editingExamId = examObj.id;
   }
@@ -1580,7 +1848,7 @@ function scanKeyFromImage(evt) {
   const url = URL.createObjectURL(file);
   img.onload = () => {
     const canvas = document.createElement('canvas');
-    const omr = runOMRProcessor(img, canvas, qCount, choiceCount, 0.30, false);
+    const omr = runOMRProcessor(img, canvas, qCount, choiceCount, 0.30, false, editingSections);
     URL.revokeObjectURL(url);
     if (!omr.ok) { showToast(omr.reason); return; }
     const current = collectCurrentKeyRows();
@@ -1613,13 +1881,13 @@ function refreshFormsTab() {
 function renderPrintableForms() {
   const container = document.getElementById('printable-forms-container');
   const examId = document.getElementById('form-exam-id').value;
-  const layout = document.getElementById('form-layout').value === '2' ? '2' : '1';
   const spareCount = Math.max(0, Math.min(10, parseInt(document.getElementById('form-spare-count').value) || 0));
   const hint = document.getElementById('form-hint');
-
-  container.className = `sheet-preview-grid layout-${layout}`;
-
   const exam = db.exams.find(e => e.id === examId);
+  const layout = (exam && exam.sections) ? '1' : (document.getElementById('form-layout').value === '2' ? '2' : '1');
+
+  container.className = `sheet-preview-grid layout-${layout}` + (exam && exam.sections ? ' sectioned' : '');
+
   if (!exam) {
     container.innerHTML = '<div class="card"><p class="section-sub">Optik form üretmek için önce bir sınav oluşturun.</p></div>';
     hint.textContent = '';
@@ -1636,15 +1904,17 @@ function renderPrintableForms() {
     formList.push({ no: '..........', name: '..............................', isSpare: true });
   }
 
-  const g = omrGeometry(exam.qCount, exam.choiceCount, exam.booklets === 'AB');
+  const g = omrGeometry(exam.qCount, exam.choiceCount, exam.booklets === 'AB', exam.sections || null);
+  const cls = exam.sections ? 'omr-sheet full-page' : 'omr-sheet';
   container.innerHTML = formList
-    .map(stu => `<div class="omr-sheet">${buildSheetSvg(exam, course, stu, g)}</div>`)
+    .map(stu => `<div class="${cls}">${buildSheetSvg(exam, course, stu, g)}</div>`)
     .join('');
 
-  // Baloncuk boyutu uyarısı (yazdırılan genişliğe göre)
   const widthMm = layout === '2' ? 92 : 190;
   const diaMm = Math.round((2 * g.r * widthMm / g.W) * 10) / 10;
-  if (diaMm < 3.4) {
+  if (exam.sections) {
+    hint.innerHTML = `Bu sınav <strong>tek A4 sayfaya</strong> sığar; her öğrenci için 1 sayfa çıkar (${formList.length} sayfa). Baloncuk çapı ≈ <strong>${diaMm} mm</strong>.`;
+  } else if (diaMm < 3.4) {
     hint.innerHTML = `<strong style="color:var(--danger);">Uyarı:</strong> Bu yerleşimde baloncuk çapı ≈ ${diaMm} mm (küçük). Kurşun kalemle doldurulacaksa daha rahat işaretleme ve güvenilir okuma için "Büyük form" yerleşimini seçin.`;
   } else {
     hint.innerHTML = `Baloncuk çapı ≈ <strong>${diaMm} mm</strong> — okuma için uygun.`;
@@ -1751,7 +2021,7 @@ function captureAndProcessFrame() {
   if (!video.videoWidth) return;
 
   const thresh = parseFloat(document.getElementById('scan-threshold').value) || 0.30;
-  const omr = runOMRProcessor(video, canvas, exam.qCount, exam.choiceCount, thresh, exam.booklets === 'AB');
+  const omr = runOMRProcessor(video, canvas, exam.qCount, exam.choiceCount, thresh, exam.booklets === 'AB', exam.sections);
 
   if (!omr.ok) {            // kamera açık kalır, yeniden denenebilir
     showToast(omr.reason);
@@ -1782,7 +2052,7 @@ function handleImageUpload(evt) {
     canvas.style.display = 'block';
 
     const thresh = parseFloat(document.getElementById('scan-threshold').value) || 0.30;
-    const omr = runOMRProcessor(img, canvas, exam.qCount, exam.choiceCount, thresh, exam.booklets === 'AB');
+    const omr = runOMRProcessor(img, canvas, exam.qCount, exam.choiceCount, thresh, exam.booklets === 'AB', exam.sections);
     if (!omr.ok) {
       showToast(omr.reason + ' (İsterseniz "Hızlı Manuel Giriş" ile elle girebilirsiniz.)');
       return;
@@ -1799,8 +2069,54 @@ function handleImageUpload(evt) {
 // OMR ORTAK GEOMETRİSİ — form üretici ve okuyucu AYNI sabitleri kullanır
 // (Tüm ölçüler "du" birimidir; form SVG'si bu birimlerle çizilir.)
 // ============================================================================
-function omrGeometry(qCount, choiceCount, hasBooklets) {
+
+// Bölümlü sınav: soruları ve başlıkları 3 sütuna akıtır
+function flowSections(sections, R) {
+  const placed = [];
+  let col = 0, row = 0, qi = 0;
+  const newCol = () => { col++; row = 0; };
+  sections.forEach(b => {
+    if (row + 4 > R) newCol();
+    const bTotal = b.dersler.reduce((a, d) => a + d.count, 0);
+    placed.push({ t: 'bolum', text: `${b.name.toLocaleUpperCase('tr')} • ${bTotal} SORU • ${b.minutes} DK`, col, row }); row++;
+    b.dersler.forEach(d => {
+      if (row + 3 > R) newCol();
+      placed.push({ t: 'ders', text: `${d.short || d.name} (${d.count})`, col, row }); row++;
+      for (let k = 0; k < d.count; k++) {
+        if (row >= R) {
+          newCol();
+          placed.push({ t: 'cont', text: `${d.short || d.name} (devam)`, col, row }); row++;
+        }
+        placed.push({ t: 'q', idx: qi++, col, row }); row++;
+      }
+    });
+  });
+  return { placed, cols: col + 1 };
+}
+
+function omrGeometry(qCount, choiceCount, hasBooklets, sections) {
   const W = 800, FC = 24;                 // FC: köşe işaretçi merkezinin kenardan uzaklığı
+  if (sections) {
+    const numCols = 3, P = 28, r = 11, bp = 34, left = 58, HH = 150;
+    const colW = (W - 2 * left) / numCols;
+    let flow = null, R = 20;
+    for (; R <= 90; R++) { flow = flowSections(sections, R); if (flow.cols <= numCols) break; }
+    const y0 = HH + 32;
+    const H = y0 + (R - 1) * P + 56;
+    const bubbles = [], headers = [];
+    flow.placed.forEach(it => {
+      const xc = left + it.col * colW, y = y0 + it.row * P;
+      if (it.t === 'q') {
+        const first = xc + 28 + 12 + r, pts = [];
+        for (let c = 0; c < choiceCount; c++) pts.push({ x: first + c * bp, y });
+        bubbles[it.idx] = { numX: xc + 28, y, pts };
+      } else {
+        headers.push({ t: it.t, text: it.text, x: xc, y, w: colW - 12 });
+      }
+    });
+    const booklet = hasBooklets ? [{ x: W - 150, y: 112 }, { x: W - 100, y: 112 }] : null;
+    return { W, H, FC, HH, P, numCols, rows: R, r, bp, bubbles, booklet, left, headers, sectioned: true };
+  }
   const numCols = qCount > 30 ? 3 : 2;
   const rows = Math.ceil(qCount / numCols);
   const HH = 150;                         // başlık alanı yüksekliği
@@ -1846,7 +2162,7 @@ function buildSheetSvg(exam, course, stu, g) {
   s += `<rect x="${FC - 9}" y="${g.H - FC - 9}" width="18" height="18" fill="#000"/>`;
 
   // Başlık
-  s += svgText(exam.title, 58, 62, 24, { bold: true, maxW: 470 });
+  s += svgText(exam.title, 58, 62, String(exam.title).length > 32 ? 19 : 24, { bold: true, maxW: 470 });
   s += svgText('Tarih: ' + (exam.date || ''), g.W - 58, 62, 16, { anchor: 'end' });
   s += svgText('Ders: ' + (course ? course.grade + ' ' + course.name : ''), 58, 92, 16, { maxW: 480 });
   s += svgText('Öğrenci: ' + stu.name + '    No: ' + stu.no, 58, 124, 17, { bold: true, maxW: 500 });
@@ -1862,13 +2178,29 @@ function buildSheetSvg(exam, course, stu, g) {
   }
   s += `<line x1="58" y1="${g.HH - 10}" x2="${g.W - 58}" y2="${g.HH - 10}" stroke="#000" stroke-width="1.5"/>`;
 
+  // Bölüm / ders başlıkları (bölümlü sınavlarda)
+  if (g.headers) {
+    g.headers.forEach(h => {
+      if (h.t === 'bolum') {
+        s += `<rect x="${h.x}" y="${h.y - 12}" width="${h.w}" height="24" rx="4" fill="#111"/>`;
+        s += svgText(h.text, h.x + 8, h.y + 4.5, 12, { bold: true, fill: '#fff', maxW: h.w - 16 });
+      } else if (h.t === 'ders') {
+        s += svgText(h.text, h.x + 2, h.y + 4.5, 14, { bold: true, maxW: h.w - 6 });
+        s += `<line x1="${h.x}" y1="${h.y + 11}" x2="${h.x + h.w}" y2="${h.y + 11}" stroke="#888" stroke-width="1"/>`;
+      } else {
+        s += svgText(h.text, h.x + 2, h.y + 4.5, 12, { fill: '#666', maxW: h.w - 6 });
+      }
+    });
+  }
+
   // Soru baloncukları
+  const numFs = g.sectioned ? 14 : 16, letFs = g.sectioned ? 11 : 13, sw = g.sectioned ? 1.5 : 1.8;
   for (let q = 0; q < exam.qCount; q++) {
     const b = g.bubbles[q];
-    s += `<text x="${b.numX}" y="${b.y + 5.5}" font-size="16" font-weight="700" text-anchor="end">${q + 1}.</text>`;
+    s += `<text x="${b.numX}" y="${b.y + 5}" font-size="${numFs}" font-weight="700" text-anchor="end">${q + 1}.</text>`;
     b.pts.forEach((pt, c) => {
-      s += `<circle cx="${pt.x}" cy="${pt.y}" r="${g.r}" fill="#fff" stroke="#111" stroke-width="1.8"/>`;
-      s += `<text x="${pt.x}" y="${pt.y + 4.5}" font-size="13" text-anchor="middle" fill="#a3a3a3">${letters[c]}</text>`;
+      s += `<circle cx="${pt.x}" cy="${pt.y}" r="${g.r}" fill="#fff" stroke="#111" stroke-width="${sw}"/>`;
+      s += `<text x="${pt.x}" y="${pt.y + 4}" font-size="${letFs}" text-anchor="middle" fill="#a3a3a3">${letters[c]}</text>`;
     });
   }
   s += '</svg>';
@@ -1903,10 +2235,10 @@ function omrApplyH(h, u, v) {
 
 // HTML5 Canvas tabanlı optik işaret okuma (OMR) motoru
 // Dönüş: { ok, reason?, answers, suspect, booklet }
-function runOMRProcessor(sourceEl, canvas, qCount, choiceCount, darkThreshold, hasBooklets) {
+function runOMRProcessor(sourceEl, canvas, qCount, choiceCount, darkThreshold, hasBooklets, sections) {
   const srcW = sourceEl.videoWidth || sourceEl.naturalWidth || sourceEl.width;
   const srcH = sourceEl.videoHeight || sourceEl.naturalHeight || sourceEl.height;
-  const maxDim = 1280;
+  const maxDim = 1600;
   const scale = Math.min(1, maxDim / Math.max(srcW, srcH));
   const w = Math.round(srcW * scale);
   const h = Math.round(srcH * scale);
@@ -2011,7 +2343,7 @@ function runOMRProcessor(sourceEl, canvas, qCount, choiceCount, darkThreshold, h
   ordered.forEach(c => ctx.strokeRect(c.minx - 3, c.miny - 3, c.bw + 6, c.bh + 6));
 
   // 3. Geometri: form tasarımı ile birebir aynı sabitler
-  const g = omrGeometry(qCount, choiceCount, !!hasBooklets);
+  const g = omrGeometry(qCount, choiceCount, !!hasBooklets, sections || null);
   const toUV = (xd, yd) => [(xd - g.FC) / (g.W - 2 * g.FC), (yd - g.FC) / (g.H - 2 * g.FC)];
   const mapPt = (xd, yd) => { const uv = toUV(xd, yd); return omrApplyH(H, uv[0], uv[1]); };
 
@@ -2125,10 +2457,15 @@ function evaluateCurrentScan() {
   const s = scoreAnswers(exam, booklet, currentScanAnswers);
 
   let hasAnySuspect = false;
-  let html = '';
+  let html = exam.sections ? subjectSummaryHtml(exam, booklet, currentScanAnswers) : '';
+  const smapScan = exam.sections ? sectionIndexMap(exam.sections) : null;
 
   for (let i = 0; i < exam.qCount; i++) {
     const q = exam.questions[i] || {};
+    if (smapScan && smapScan[i].dersStart) {
+      if (smapScan[i].bolumStart) html += `<div class="key-sec-bolum">${escapeHtml(smapScan[i].bolumInfo)}</div>`;
+      html += `<div class="key-sec-ders">${escapeHtml(smapScan[i].dersInfo)}</div>`;
+    }
     const keyAns = keyFor(q, booklet);
     const stuAns = currentScanAnswers[i] || '';
     const isWarn = currentScanSuspect[i] || false;
@@ -2299,14 +2636,15 @@ function renderReport() {
   // 1. Kazanım Analizi
   const outcomeMap = {};
   exam.questions.forEach((q, qIdx) => {
-    if (!q.outcome) return;
-    if (!outcomeMap[q.outcome]) outcomeMap[q.outcome] = { title: q.outcome, totalAttempts: 0, correctCount: 0, qNums: [] };
-    outcomeMap[q.outcome].qNums.push('S' + (qIdx + 1));
+    const topic = qTopic(q);
+    if (!topic) return;
+    if (!outcomeMap[topic]) outcomeMap[topic] = { title: topic, totalAttempts: 0, correctCount: 0, qNums: [] };
+    outcomeMap[topic].qNums.push('S' + (qIdx + 1));
 
     examResults.forEach(r => {
       const keyAns = keyFor(q, r.booklet);
-      outcomeMap[q.outcome].totalAttempts++;
-      if (isCorrectAns(r.answers[qIdx], keyAns)) outcomeMap[q.outcome].correctCount++;
+      outcomeMap[topic].totalAttempts++;
+      if (isCorrectAns(r.answers[qIdx], keyAns)) outcomeMap[topic].correctCount++;
     });
   });
 
@@ -2392,18 +2730,9 @@ function renderReport() {
     const stuName = stu ? `${stu.no} - ${stu.name}` : 'Öğrenci';
     const stuNoOnly = stu && stu.no ? stu.no : '?';   // prompta kişisel veri girmesin: yalnızca okul numarası
 
-    const missedOutcomes = [];
-    const missedQNums = [];
-
-    exam.questions.forEach((q, idx) => {
-      const keyAns = keyFor(q, r.booklet);
-      if (!isCorrectAns(r.answers[idx], keyAns)) {
-        missedQNums.push('S' + (idx + 1));
-        if (q.outcome && !missedOutcomes.includes(q.outcome)) {
-          missedOutcomes.push(q.outcome);
-        }
-      }
-    });
+    const focus = studentFocus(exam, r);
+    const missedOutcomes = focus.items;
+    const missedQNums = focus.missedNums;
 
     const promptText = buildStudentPrompt(course, exam, stuNoOnly, r.score, missedOutcomes, missedQNums);
     const promptIdx = window._promptStore.push(promptText) - 1;
@@ -2418,10 +2747,11 @@ function renderReport() {
           </div>
         </div>
 
+        ${exam.sections ? subjectSummaryHtml(exam, r.booklet, r.answers) : ''}
         ${missedQNums.length > 0 ? `
           <div style="font-size:0.82rem; color:var(--text-muted); margin:6px 0;">
             <strong>Hatalı/Boş Sorular:</strong> ${missedQNums.join(', ')}
-            ${missedOutcomes.length > 0 ? `<br><strong>Eksik Kazanımlar:</strong> ${escapeHtml(missedOutcomes.join(' | '))}` : ''}
+            ${missedOutcomes.length > 0 ? `<br><strong>${exam.sections ? 'Zayıf Dersler' : 'Eksik Kazanımlar'}:</strong> ${escapeHtml(missedOutcomes.join(' | '))}` : ''}
           </div>
           <button class="btn btn-primary btn-sm btn-block" onclick="copyPromptByIndex(${promptIdx})">
             Kişiye Özel Telafi Çalışma Föyü Promptunu Kopyala
@@ -2437,7 +2767,7 @@ function renderReport() {
 function buildStudentPrompt(course, exam, studentNo, score, missedOutcomes, missedQNums) {
   const gradeCourse = course ? `${course.grade} ${course.name}` : 'Ders';
   const focusArea = missedOutcomes.length > 0
-    ? `eksik olduğu şu kazanımlar için:\n- ${missedOutcomes.join('\n- ')}`
+    ? `${exam.sections ? 'zayıf kaldığı şu dersler/konular için' : 'eksik olduğu şu kazanımlar için'}:\n- ${missedOutcomes.join('\n- ')}`
     : `"${exam.title}" sınavında yanlış/boş bıraktığı ${missedQNums.join(', ')} numaralı soruların konularına yönelik`;
 
   return `${gradeCourse} dersinde "${exam.title}" değerlendirmesinden ${score} puan alan ${studentNo} numaralı öğrencinin ${focusArea}\n\nÖğrencinin seviyesine uygun, konuyu kısa ve anlaşılır özetleyen, 2 adet adım adım çözümlü örnek içeren ve sonunda kolaydan zora 5 pekiştirme sorusu ile cevap anahtarı barındıran 1 sayfalık kişiye özel telafi çalışma föyü hazırla.`;
@@ -2496,22 +2826,19 @@ function exportResultsCSV() {
   const examResults = db.results.filter(r => r.examId === exam.id);
   if (examResults.length === 0) { showToast('Dışa aktarılacak sonuç yok.'); return; }
 
-  let csv = '\uFEFFOkul No;Adı Soyadı;Kitapçık;Doğru;Yanlış;Boş;Net;Puan;Eksik Kazanımlar\n';
+  const dersNames = exam.sections ? subjectStats(exam, 'A', []).map(d => d.short) : [];
+  let csv = '\uFEFFOkul No;Adı Soyadı;Kitapçık;Doğru;Yanlış;Boş;Net;Puan;' +
+    dersNames.map(n => csvEsc(n + ' Net')).join(';') + (dersNames.length ? ';' : '') +
+    (exam.sections ? 'Zayıf Dersler' : 'Eksik Kazanımlar') + '\n';
   examResults.forEach(r => {
     const stu = course ? course.students.find(s => s.id === r.studentId) : null;
-    const missed = [];
-    exam.questions.forEach((q, idx) => {
-      const keyAns = keyFor(q, r.booklet);
-      if (!isCorrectAns(r.answers[idx], keyAns) && q.outcome && !missed.includes(q.outcome)) {
-        missed.push(q.outcome);
-      }
-    });
+    const focus = studentFocus(exam, r);
+    const dersNets = exam.sections ? subjectStats(exam, r.booklet, r.answers).map(d => csvEsc(String(d.net).replace('.', ','))) : [];
     csv += [
       csvEsc(stu ? stu.no : ''), csvEsc(stu ? stu.name : ''), csvEsc(r.booklet),
       r.correct, r.wrong, r.blank,
-      csvEsc(String(r.net).replace('.', ',')), csvEsc(String(r.score).replace('.', ',')),
-      csvEsc(missed.join(' | '))
-    ].join(';') + '\n';
+      csvEsc(String(r.net).replace('.', ',')), csvEsc(String(r.score).replace('.', ','))
+    ].concat(dersNets).concat([csvEsc(focus.items.join(' | '))]).join(';') + '\n';
   });
 
   const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
